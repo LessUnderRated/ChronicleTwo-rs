@@ -5,7 +5,6 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include <windows.h>
 #elif defined(__ANDROID__)
 // Android's iconv converts only Unicode and Latin-1; Kazarov's Rust core has CP932.
