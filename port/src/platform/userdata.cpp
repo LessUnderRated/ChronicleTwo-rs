@@ -6535,6 +6535,13 @@ namespace {
 
 /**
  *
+ * Lowest base attack of a rebalanced transformation: the Wind Gemron's, the lowest of the Gemrons'.
+ *
+ */
+constexpr int kRebalancedMinimumAttack = 33;
+
+/**
+ *
  * Gives a table's entry for the current language, falling back to the first entry outside the table.
  *
  */
@@ -6734,7 +6741,8 @@ int CGameDataUsed::Boiled() {
 }
 
 // Retail accepts any name under 32 bytes for every family, overrunning the 21-byte fish name and the
-// 26-byte attachment name. Names are cut to the family's field instead.
+// 26-byte attachment name. Names are cut to the family's field instead, never inside a bracketed tag
+// such as a PAL accent ([UNI00e9]), which the font would print as text.
 void CGameDataUsed::SetName(char *name) {
     const auto field = RenameField(*this);
     const auto text = dc2::text::View(name);
@@ -6742,7 +6750,20 @@ void CGameDataUsed::SetName(char *name) {
         return;
     }
 
-    dc2::text::Copy(field, text);
+    auto kept = dc2::text::Fit(text, field.size() - 1);
+    if (kept.size() < text.size()) {
+        // Brackets count only at character starts: a Shift-JIS trail byte can be 0x5B or 0x5D.
+        std::size_t open = std::string_view::npos;
+        for (std::size_t at = 0; at < kept.size(); at += dc2::text::IsShiftJisLead(static_cast<unsigned char>(kept[at])) ? 2 : 1) {
+            if (kept[at] == '[') {
+                open = at;
+            } else if (kept[at] == ']') {
+                open = std::string_view::npos;
+            }
+        }
+        kept = kept.substr(0, open);
+    }
+    dc2::text::Copy(field, kept);
     const char *default_name = GetItemMessage(item_no);
     rename_flag = default_name != nullptr && std::strcmp(default_name, field.data()) != 0 ? 1 : 0;
 }
@@ -6802,7 +6823,7 @@ void CGameDataUsed::GetMsgAddInfo(char **message, char **extra_message, int *val
 }
 
 /**
- * Returns the transformation's attack with optional faster level growth and the retail cap.
+ * Returns the transformation's attack with the optional base floor and faster level growth, and the retail cap.
  */
 int MOS_CHANGE_PARAM::GetAttackVol(int monster_no) {
     if (monster_no < 0) {
@@ -6812,9 +6833,11 @@ int MOS_CHANGE_PARAM::GetAttackVol(int monster_no) {
     if (param == nullptr) {
         return 0;
     }
-    const float growth = ConfigGet().transformation_stats ? 4.0f : 2.0f;
+    const bool  rebalanced = ConfigGet().transformation_stats;
+    const int   base = rebalanced ? std::max<int>(param->attack, kRebalancedMinimumAttack) : param->attack;
+    const float growth = rebalanced ? 4.0f : 2.0f;
     const float scale = 1.0f + growth * (static_cast<float>(level) / 98.0f);
-    return std::min(fptosi(static_cast<float>(param->attack) * scale), 999);
+    return std::min(fptosi(static_cast<float>(base) * scale), 999);
 }
 
 /**

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "actionchara.hpp"
 #include "cameracontrol.hpp"
@@ -255,10 +256,21 @@ static int EventSquareJump;
 
 /**
  *
- * Whether the town loop permits scene drawing.
+ * Town loop draw flags, from EditDrawFlagBit.
  *
  */
 static int EditDrawFlag;
+
+namespace {
+/**
+ *
+ * Bits of EditDrawFlag.
+ *
+ */
+enum class EditDrawFlagBit : int {
+    MenuOpening = 0x1, /**< The field is drawn for the tick that opens a walk-mode menu. */
+};
+} // namespace
 
 /**
  *
@@ -884,11 +896,14 @@ void EditInit(INIT_LOOP_ARG arg) {
         LoadMap();
     }
 
-    MainCharaBuff.Align64();
-    MainCharaBuff.stSetLocked(true);
-    data_size = MainCharaBuff.stGetRest();
-    SubDataBuff.stSetBorrowedBuffer(MainCharaBuff, std::span(MainCharaBuff.stGetTop(), static_cast<std::size_t>(data_size)));
-    SubDataBuff.stReset();
+    // A sub map EditMapJump loaded (maps 11 to 14) already holds this rest of MainCharaBuff; resetting it would drop that map.
+    if (MainScene->GetMap(sub_map.map_no) == nullptr) {
+        MainCharaBuff.Align64();
+        MainCharaBuff.stSetLocked(true);
+        data_size = MainCharaBuff.stGetRest();
+        SubDataBuff.stSetBorrowedBuffer(MainCharaBuff, std::span(MainCharaBuff.stGetTop(), static_cast<std::size_t>(data_size)));
+        SubDataBuff.stReset();
+    }
     SetCurrentDir(nullptr);
     sceVu0FVECTOR position = {0.0f, 0.0f, 0.0f, 0.0f};
     player = MainScene->GetCharacter(MainScene->player_chara);
@@ -1709,7 +1724,7 @@ int EditLoop() {
         }
 
         if (open_menu != 0) {
-            EditDrawFlag |= 0x1;
+            EditDrawFlag |= std::to_underlying(EditDrawFlagBit::MenuOpening);
         }
     }
 
@@ -1848,7 +1863,7 @@ int EditLoop() {
         }
 
         if (open_menu != 0) {
-            EditDrawFlag &= ~0x1;
+            EditDrawFlag &= ~std::to_underlying(EditDrawFlagBit::MenuOpening);
 
             if (!(0 < MainScene->bg_load_step)) {
                 CScene *const fade_scene = MainScene;
@@ -3094,7 +3109,7 @@ int EditDrawCore() {
             SetTookPhotoData(picture);
         }
 
-        if ((EditDrawFlag & 0x1) == 0) {
+        if ((EditDrawFlag & std::to_underlying(EditDrawFlagBit::MenuOpening)) == 0) {
             DrawTakePhotoSystem(0x9A, invent);
         }
     }
@@ -3125,6 +3140,12 @@ int EditDrawCore() {
 
     if (SubGameRunning() != 0) {
         show_system = 0;
+    }
+
+    // The frame a menu opens on becomes the menu's picture of the world. Retail leaves the camera's prompts out of
+    // it (above) and covers this corner with menu art; the Item page shows the whole picture, so the icon stays out.
+    if ((EditDrawFlag & std::to_underlying(EditDrawFlagBit::MenuOpening)) != 0) {
+        show_system = false;
     }
 
     if (show_system) {

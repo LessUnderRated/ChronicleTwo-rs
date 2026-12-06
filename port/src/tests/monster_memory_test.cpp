@@ -188,6 +188,21 @@ TEST_P(MonsterMemory, ModelCopySizesItsSlotBeforeAllocatingScriptStacks) {
     int second_capacity = 0;
     copy_model(768, second_capacity);
     EXPECT_GT(second_capacity, first_capacity);
+
+    // A smaller monster shrinks the slot within its block, and so does loading a floor, which binds every slot back to
+    // its script stack. Either way the larger model then regrows the slot in the same block.
+    slot.stReset();
+    int smaller_capacity = 0;
+    copy_model(512, smaller_capacity);
+    EXPECT_EQ(smaller_capacity, first_capacity);
+    slot.stReset();
+    int regrown_capacity = 0;
+    copy_model(768, regrown_capacity);
+    EXPECT_EQ(regrown_capacity, second_capacity);
+    PrepareMonsterMemory(*manager);
+    int reload_capacity = 0;
+    copy_model(768, reload_capacity);
+    EXPECT_EQ(reload_capacity, second_capacity);
 }
 
 INSTANTIATE_TEST_SUITE_P(MoreMonsters, MonsterMemory, testing::Bool(),
@@ -243,6 +258,34 @@ TEST(MonsterViews, DestroyedSceneRevokesManagerWhileCharacterOwnerSurvives) {
     manager->ThinkHost();
     manager->DrawShadowActMonster();
     manager->RunScript(0);
+}
+
+TEST(MonsterViews, ClearingTheStackOfAMonstersModelKeepsTheMonsterInItsSlot) {
+    // Loading a dungeon map clears the stacks that hold the monsters' models while the last fight's monsters are still in
+    // their slots. A slot's monster lasts as long as the dungeon, so the next placement must still find it.
+    alignas(64) static u_long128 storage[1024]{};
+    mgCMemory                    models;
+    models.stSetBuffer(storage, 1024);
+    auto manager = std::make_unique<CMonsterMan>();
+    auto scene = std::make_unique<CScene>();
+    scene->chara_num = DNG_CHARA_SLOT_MONSTER_END;
+    scene->stack_num = 1;
+    scene->stack[0] = &models;
+    auto monster = std::make_shared<CActiveMonster>();
+    ASSERT_EQ(scene->AssignChara(DNG_CHARA_SLOT_MONSTER, dc2::scene::CharacterResource::FromOwned(monster)), DNG_CHARA_SLOT_MONSTER);
+    dc2::test::ScopedGlobalObject<FxScriptMan> effects;
+    manager->Initialize(scene.get());
+    auto *frame = dc2::memory::NewObject<mgCFrame>(models);
+    ASSERT_NE(frame, nullptr);
+    monster->CObjectFrame::frame = frame;
+    ASSERT_TRUE(dc2::character::CaptureModelResources(*monster, models));
+    monster->state = ACTIVE_MONSTER_LIVE;
+
+    scene->ClearStack(0);
+    EXPECT_EQ(manager->GetActiveMonster(0), monster.get());
+    EXPECT_EQ(manager->SearchActiveMonsterBlock(), 0);
+    EXPECT_EQ(monster->state, ACTIVE_MONSTER_NONE);
+    EXPECT_EQ(monster->CObjectFrame::frame, nullptr);
 }
 
 TEST(MonsterConstruction, ReusedStorageStartsWithDefinedControllerAndInactiveMonsterFields) {

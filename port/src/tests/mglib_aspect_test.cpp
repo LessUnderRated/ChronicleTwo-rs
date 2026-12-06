@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +25,7 @@
 #include "menudraw.hpp"
 #include "menumain.hpp"
 #include "mg_drawprim.hpp"
+#include "mg_frame.hpp"
 #include "mg_memory.hpp"
 #include "mg_texture.hpp"
 #include "mglib.hpp"
@@ -241,6 +243,52 @@ TEST(MglibAspect, ExtentKeepsWidthWhenNarrow) {
     EXPECT_NEAR(e.right, 512.0f, 0.5f);
     EXPECT_LT(e.top, 0.0f);
     EXPECT_GT(e.bottom, 480.0f);
+}
+
+// The flashback frames and speed lines are billboards that an event keeps in front of the camera, sized for retail's
+// screen. Under such a model's root a billboard stretches with the view; any other billboard keeps retail's shape.
+void ExpectScreenFillingBillboard(int width, int height, float stretch_x, float stretch_y) {
+    AspectRenderer renderer(width, height);
+    mgRenderInfo.camera_pos[0] = 30.0f;
+    mgRenderInfo.camera_pos[1] = 50.0f;
+    mgRenderInfo.camera_pos[2] = 100.0f;
+    mgRenderInfo.camera_pos[3] = 1.0f;
+
+    for (const bool fills_screen : {true, false}) {
+        SCOPED_TRACE(fills_screen ? "model kept in front of the camera" : "other model");
+        mgCFrame     root;
+        mgCFrame     billboard;
+        mgCFrameAttr attr{};
+        const float  scale[4] = {2.0f, 2.0f, 2.0f, 0.0f};
+        root.use_srt = 1;
+        std::memcpy(root.scale, scale, sizeof(root.scale));
+        root.changed = 1;
+        root.fills_screen = fills_screen;
+        attr.billboard = MG_FRAME_BILLBOARD_FULL;
+        billboard.attr = &attr;
+        billboard.parent = &root;
+        billboard.changed = 1;
+
+        float matrix[4][4];
+        billboard.GetBBoardMatrix(MG_FRAME_BILLBOARD_FULL, matrix, &mgRenderInfo);
+        const auto length = [&](int row) { return std::hypot(matrix[row][0], matrix[row][1], matrix[row][2]); };
+        EXPECT_NEAR(length(0), 2.0f * (fills_screen ? stretch_x : 1.0f), 0.01f) << "across the screen";
+        EXPECT_NEAR(length(1), 2.0f * (fills_screen ? stretch_y : 1.0f), 0.01f) << "up the screen";
+        EXPECT_NEAR(length(2), 2.0f, 0.01f) << "towards the camera";
+    }
+}
+
+TEST(MglibAspect, ScreenFillingBillboardWidensAtSixteenNine) {
+    ExpectScreenFillingBillboard(1280, 720, 4.0f / 3.0f, 1.0f);
+}
+
+TEST(MglibAspect, ScreenFillingBillboardKeepsRetailShapeAtFourThree) {
+    ExpectScreenFillingBillboard(1024, 768, 1.0f, 1.0f);
+}
+
+TEST(MglibAspect, ScreenFillingBillboardHeightensWhenNarrow) {
+    // 800x1200 keeps the 512 columns at 800 pixels; at 4:3 a row is 1.25 pixels, so 960 rows show.
+    ExpectScreenFillingBillboard(800, 1200, 1.0f, 2.0f);
 }
 
 TEST(MglibAspect, CullAtMinusFortyWhenWider) {
@@ -1107,6 +1155,84 @@ TEST(MglibAspect, CharacterBackdropContinuesArtworkAt1920x1080) {
 
 TEST(MglibAspect, CharacterBackdropContinuesArtworkAt3840x2160) {
     ExpectMenuBackdropContinuation(3840, 2160, 1);
+}
+
+// The Character page slides in and out beside the main frame (bg16), which the menu draws first. Once the page has
+// left the right edge, the frame's own artwork fills the right flank and the page's mirror must not cover it; settled,
+// the page still mirrors itself into that flank.
+TEST(MglibAspect, CharacterSlideLeavesTheRightFlankToTheMainFrame) {
+    AspectRenderer         renderer(1920, 1080);
+    std::vector<u_long128> arena(4096);
+    std::vector<u_long128> frame_pixels(1024 * 512 * 4 / 16);
+    std::vector<u_long128> page_pixels(1024 * 1024 * 4 / 16);
+    mgCMemory              memory;
+    memory.stSetBuffer(arena.data(), static_cast<int>(arena.size()));
+    mgTexManager.SetTableBuffer(16, 4, &memory);
+    mgTexManager.Initialize(0x1000, -1);
+    // Opaque artwork, red 80 for the frame and 160 for the page.
+    const auto paint = [](std::vector<u_long128> &pixels, int width, int height, uint8_t red) {
+        auto *rgba = reinterpret_cast<uint8_t *>(pixels.data());
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                rgba[(y * 1024 + x) * 4] = red;
+                rgba[(y * 1024 + x) * 4 + 3] = 255;
+            }
+        }
+    };
+    paint(frame_pixels, 704, 416, 80);
+    paint(page_pixels, 513, 768, 160);
+    u_long128  *levels[MG_TEXTURE_LEVEL_MAX] = {frame_pixels.data()};
+    char        frame_name[] = "bg16";
+    char        page_name[] = "chr_bg";
+    mgCTexture *frame = mgTexManager.EnterTexture(0, frame_name, levels, 1024, 512, 32, nullptr, 0, 0);
+    levels[0] = page_pixels.data();
+    mgCTexture *page = mgTexManager.EnterTexture(0, page_name, levels, 1024, 1024, 32, nullptr, 0, 0);
+    ASSERT_NE(frame, nullptr);
+    ASSERT_NE(page, nullptr);
+    const auto mapping = gfx::GetLogicalMapping(gfx::kMainTarget);
+
+    struct Pose {
+        int   frame_left;
+        float page_left;
+        int   right_flank_red;
+    };
+
+    // Left edges 14 frames into the town menu's Character exit, then with the page settled.
+    for (const Pose pose : {
+             Pose{283, -229.0f, 80 },
+             Pose{510, -2.0f,   160}
+    }) {
+        SCOPED_TRACE(pose.frame_left);
+        mgSetBackGround(0, 0, 0, 128);
+        mgBeginFrame(nullptr);
+        mgCDrawPrim prim;
+        SetSpriteEnv(&prim, MENU_SPRITE_ENV_TEXTURE);
+        prim.Bilinear(1);
+        prim.Begin(MG_PRIM_SPRITE);
+        prim.Texture(frame);
+        prim.Color(128, 128, 128, 128);
+        PrimQuad(&prim, mgRect<int>(pose.frame_left, 0, 704, 480), mgRect<int>(0, 0, 704, 416));
+        prim.End();
+        prim.Begin(MG_PRIM_SPRITE);
+        prim.Texture(page);
+        prim.Color(128, 128, 128, 128);
+        PrimQuad(&prim, mgRect<float>(pose.page_left, -315, 513, 883), mgRect<int>(0, 0, 513, 768));
+        prim.End();
+        mgEndFrame(nullptr);
+        std::vector<uint8_t> rgba;
+        uint32_t             width = 0;
+        uint32_t             height = 0;
+        ASSERT_TRUE(mgPortCanonicalReadColor(gfx::kMainTarget, rgba, width, height));
+        const auto red = [&](float x) {
+            const int sx = static_cast<int>(mapping.offset_x + x * mapping.scale_x);
+            return static_cast<int>(rgba[(static_cast<size_t>(height / 2) * width + sx) * 4]);
+        };
+        EXPECT_NEAR(red(pose.page_left + 200.0f), 160, 4) << "the page's own artwork";
+        for (float x : {530.0f, 560.0f, 590.0f}) {
+            EXPECT_NEAR(red(x), pose.right_flank_red, 4) << "right flank at x=" << x;
+        }
+    }
+    mgTexManager.Initialize(0x1000, -1);
 }
 
 TEST(MglibAspect, InventBackdropContinuesArtworkAt1920x1080) {
